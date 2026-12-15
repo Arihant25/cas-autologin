@@ -1,12 +1,8 @@
 // Waits for the CAS login form to be prefilled, then submits it.
 (async () => {
-  const POLL_MS = 100;
   const MAX_WAIT_MS = 6000;
   const COOLDOWN_MS = 20000; // don't retry in a loop if the login fails
   const KEY = 'casAutologinLastAttempt';
-
-  const { enabled = true } = await chrome.storage.local.get('enabled');
-  if (!enabled) return;
 
   const form = document.getElementById('fm1');
   const user = form?.querySelector('#username');
@@ -18,12 +14,6 @@
   const last = Number(sessionStorage.getItem(KEY) || 0);
   if (Date.now() - last < COOLDOWN_MS) return;
 
-  // If the user starts typing or clicking themselves, back off.
-  let userActed = false;
-  const stop = () => { userActed = true; };
-  document.addEventListener('keydown', stop, { capture: true, once: true });
-  document.addEventListener('mousedown', stop, { capture: true, once: true });
-
   const isAutofilled = (el) => {
     for (const sel of [':autofill', ':-webkit-autofill']) {
       try { if (el.matches(sel)) return true; } catch {}
@@ -33,30 +23,53 @@
   const hasValue = (el) => el.value.trim() !== '';
   const ready = (el) => hasValue(el) || isAutofilled(el);
 
-  const start = Date.now();
-  while (Date.now() - start < MAX_WAIT_MS) {
-    if (userActed) return;
-    if (ready(user) && ready(pass)) break;
-    await new Promise((r) => setTimeout(r, POLL_MS));
+  // Chrome starts a CSS animation on autofilled inputs; listening for it tells
+  // us the instant autofill happens instead of waiting for the next poll.
+  const style = document.createElement('style');
+  style.textContent =
+    '@keyframes casAutofillStart{from{}to{}}' +
+    'input:-webkit-autofill{animation-name:casAutofillStart;animation-duration:1ms}';
+  document.documentElement.appendChild(style);
+
+  const enabledP = chrome.storage.local.get('enabled').then((r) => r.enabled !== false);
+
+  let done = false;
+  let userActed = false;
+  const cleanup = () => {
+    done = true;
+    clearInterval(poll);
+    clearTimeout(giveUp);
+    document.removeEventListener('animationstart', check, true);
+    form.removeEventListener('input', check, true);
+    style.remove();
+  };
+  const stop = () => { userActed = true; cleanup(); };
+  document.addEventListener('keydown', stop, { capture: true, once: true });
+  document.addEventListener('mousedown', stop, { capture: true, once: true });
+
+  async function check() {
+    if (done || userActed || !(ready(user) && ready(pass))) return;
+    cleanup();
+    if (!(await enabledP)) return;
+    sessionStorage.setItem(KEY, String(Date.now()));
+
+    if (hasValue(user) && hasValue(pass)) {
+      // Values are readable (e.g. filled by a password-manager extension): submit directly.
+      const btn = form.querySelector('button[type="submit"], input[type="submit"]');
+      form.requestSubmit(btn || undefined);
+      return;
+    }
+
+    // Chrome's own autofill hides values from page JS until a real user gesture,
+    // so a scripted submit would post an empty password. Ask the background worker
+    // to send a trusted click on the password field + an Enter keypress.
+    const r = pass.getBoundingClientRect();
+    chrome.runtime.sendMessage({ type: 'pressEnter', x: r.left + r.width / 2, y: r.top + r.height / 2 });
   }
-  if (userActed || !(ready(user) && ready(pass))) return;
 
-  sessionStorage.setItem(KEY, String(Date.now()));
-
-  if (hasValue(user) && hasValue(pass)) {
-    // Values are readable (e.g. filled by a password-manager extension): submit directly.
-    const btn = form.querySelector('button[type="submit"], input[type="submit"]');
-    form.requestSubmit(btn || undefined);
-    return;
-  }
-
-  // Chrome's own autofill hides values from page JS until a real user gesture,
-  // so a scripted submit would post an empty password. Ask the background worker
-  // to send a trusted click on the password field + an Enter keypress.
-  const r = pass.getBoundingClientRect();
-  chrome.runtime.sendMessage({
-    type: 'pressEnter',
-    x: r.left + r.width / 2,
-    y: r.top + r.height / 2,
-  });
+  document.addEventListener('animationstart', check, true);
+  form.addEventListener('input', check, true);
+  const poll = setInterval(check, 25); // fallback for fillers that fire no events
+  const giveUp = setTimeout(cleanup, MAX_WAIT_MS);
+  check();
 })();
